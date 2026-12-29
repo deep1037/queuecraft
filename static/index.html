@@ -1,0 +1,7 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>QueueCraft</title><link rel="stylesheet" href="/ui/styles.css"></head><body>
+<aside><div class="logo">QC</div><nav><a class="active">Operations</a><a>Jobs</a><a>Workers</a><a>DLQ</a></nav></aside>
+<main><header><div><p>PRODUCTION WORKFLOWS</p><h1>Queue Observatory</h1></div><button id="theme">Theme</button></header>
+<section class="metrics" id="metrics"></section>
+<section class="panel"><div class="panel-head"><h2>Submit job</h2><span>Real-time worker pool</span></div>
+<form id="job"><input id="payload" value='{"sleep_seconds":0.1}'><select id="priority"><option value="1">High</option><option value="2" selected>Normal</option><option value="3">Low</option></select><button>Dispatch</button></form></section>
+<section class="panel"><h2>Job ledger</h2><div id="jobs"></div></section></main><script src="/ui/app.js"></script></body></html>
