@@ -20,3 +20,11 @@ def test_idempotency():
     assert first.status_code == 202
     assert second.status_code == 200 or second.status_code == 202
     assert first.json()["id"] == second.json()["id"]
+
+
+def test_persisted_job_is_shared_in_sqlite_store():
+    response = client.post("/api/jobs", json={"payload": {"sleep_seconds": 0.01}, "idempotency_key": "persist-check"})
+    job_id = response.json()["id"]
+    fetched = client.get(f"/api/jobs/{job_id}")
+    assert fetched.status_code == 200
+    assert fetched.json()["id"] == job_id

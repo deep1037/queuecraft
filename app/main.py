@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from app.store import SQLiteJobStore
 
 app = FastAPI(title="QueueCraft", version="0.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
@@ -36,6 +37,7 @@ ready: dict[int, deque[str]] = {1: deque(), 2: deque(), 3: deque()}
 delayed: dict[str, dict] = {}
 workers: dict[str, dict] = {}
 history: deque[dict] = deque(maxlen=500)
+job_store = SQLiteJobStore()
 sequence = itertools.count()
 idempotency: dict[str, str] = {}
 running: set[str] = set()
@@ -65,11 +67,13 @@ async def execute(job: dict, worker_id: str) -> None:
     job["status"] = "running"
     job["worker_id"] = worker_id
     job["started_at"] = utcnow()
+    job_store.update_status(job["id"], "running", worker_id=worker_id, started_at=job["started_at"])
     workers[worker_id]["current_job"] = job["id"]
     try:
         await asyncio.wait_for(simulate_job(job["payload"]), timeout=job["timeout_seconds"])
         job["status"] = "completed"
         job["completed_at"] = utcnow()
+        job_store.update_status(job["id"], "completed", completed_at=job["completed_at"], worker_id=worker_id)
     except asyncio.TimeoutError:
         job["status"] = "failed"
         job["error"] = "timeout"
@@ -100,9 +104,13 @@ async def retry_or_dead_letter(job: dict) -> None:
         job["status"] = "scheduled"
         job["scheduled_at"] = time.time() + delay
         delayed[job["id"]] = job
+        job_store.update_status(job["id"], "scheduled", attempt=job["attempt"],
+                                scheduled_at=job["scheduled_at"], error=job["error"])
     else:
         job["status"] = "dead_letter"
         job["completed_at"] = utcnow()
+        job_store.update_status(job["id"], "dead_letter", attempt=job["attempt"],
+                                completed_at=job["completed_at"], error=job["error"])
 
 
 async def worker_loop(worker_id: str) -> None:
@@ -112,7 +120,9 @@ async def worker_loop(worker_id: str) -> None:
             if job["scheduled_at"] <= now:
                 del delayed[job_id]
                 await enqueue(job)
-        job = next_job()
+        job = job_store.claim(worker_id)
+        if job is None:
+            job = next_job()
         if job:
             await execute(job, worker_id)
         else:
@@ -138,14 +148,19 @@ async def submit(req: JobRequest) -> dict:
         raise HTTPException(400, "priority must be 1 (high), 2 (normal), or 3 (low)")
     if req.idempotency_key and req.idempotency_key in idempotency:
         return jobs[idempotency[req.idempotency_key]]
+    if req.idempotency_key:
+        persisted = job_store.get_by_idempotency(req.idempotency_key)
+        if persisted:
+            return persisted
     job_id = str(uuid.uuid4())
     job = {"id": job_id, "payload": req.payload, "priority": req.priority,
            "status": "scheduled" if req.scheduled_at else "queued",
            "scheduled_at": req.scheduled_at or time.time(),
            "max_attempts": req.max_attempts, "timeout_seconds": req.timeout_seconds,
            "attempt": 0, "created_at": utcnow(), "worker_id": None,
-           "completed_at": None, "error": None}
+           "completed_at": None, "error": None, "idempotency_key": req.idempotency_key}
     jobs[job_id] = job
+    job_store.insert(job)
     if req.idempotency_key:
         idempotency[req.idempotency_key] = job_id
     await enqueue(job)
@@ -154,14 +169,16 @@ async def submit(req: JobRequest) -> dict:
 
 @app.get("/api/jobs")
 def list_jobs() -> list[dict]:
-    return list(jobs.values())
+    persisted = job_store.list()
+    return persisted or list(jobs.values())
 
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str) -> dict:
-    if job_id not in jobs:
+    persisted = job_store.get(job_id)
+    if persisted is None and job_id not in jobs:
         raise HTTPException(404, "Job not found")
-    return jobs[job_id]
+    return persisted or jobs[job_id]
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -175,6 +192,7 @@ def cancel(job_id: str) -> dict:
         raise HTTPException(409, "Running job cancellation is not supported by this local worker")
     job["status"] = "cancelled"
     job["completed_at"] = utcnow()
+    job_store.update_status(job_id, "cancelled", completed_at=job["completed_at"])
     delayed.pop(job_id, None)
     for queue in ready.values():
         if job_id in queue:

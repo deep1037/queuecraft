@@ -2,3 +2,13 @@ services:
   api:
     build: .
     ports: ["8000:8000"]
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: queuecraft
+      POSTGRES_USER: queuecraft
+      POSTGRES_PASSWORD: queuecraft
+    ports: ["5432:5432"]
