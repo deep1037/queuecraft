@@ -1,5 +1,4 @@
 import asyncio
-import itertools
 import time
 import uuid
 from collections import deque
@@ -38,28 +37,12 @@ delayed: dict[str, dict] = {}
 workers: dict[str, dict] = {}
 history: deque[dict] = deque(maxlen=500)
 job_store = SQLiteJobStore()
-sequence = itertools.count()
-idempotency: dict[str, str] = {}
 running: set[str] = set()
+worker_tasks: list[asyncio.Task] = []
 
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-async def enqueue(job: dict) -> None:
-    run_at = job["scheduled_at"]
-    if run_at and run_at > time.time():
-        delayed[job["id"]] = job
-    else:
-        ready[job["priority"]].append(job["id"])
-
-
-def next_job() -> dict | None:
-    for priority in (1, 2, 3):
-        if ready[priority]:
-            return jobs[ready[priority].popleft()]
-    return None
 
 
 async def execute(job: dict, worker_id: str) -> None:
@@ -103,7 +86,6 @@ async def retry_or_dead_letter(job: dict) -> None:
         delay = min(2 ** (job["attempt"] - 1), 30)
         job["status"] = "scheduled"
         job["scheduled_at"] = time.time() + delay
-        delayed[job["id"]] = job
         job_store.update_status(job["id"], "scheduled", attempt=job["attempt"],
                                 scheduled_at=job["scheduled_at"], error=job["error"])
     else:
@@ -114,15 +96,11 @@ async def retry_or_dead_letter(job: dict) -> None:
 
 
 async def worker_loop(worker_id: str) -> None:
+    # SQLite is the single authoritative queue. Never fall back to a second
+    # in-memory queue after a claim; that could execute the same job twice.
     while True:
-        now = time.time()
-        for job_id, job in list(delayed.items()):
-            if job["scheduled_at"] <= now:
-                del delayed[job_id]
-                await enqueue(job)
+        workers[worker_id]["heartbeat"] = time.time()
         job = job_store.claim(worker_id)
-        if job is None:
-            job = next_job()
         if job:
             await execute(job, worker_id)
         else:
@@ -134,20 +112,27 @@ async def startup() -> None:
     for index in range(2):
         worker_id = f"worker-{index + 1}"
         workers[worker_id] = {"id": worker_id, "heartbeat": time.time(), "current_job": None}
-        asyncio.create_task(worker_loop(worker_id))
+        worker_tasks.append(asyncio.create_task(worker_loop(worker_id)))
+
+
+@app.on_event("shutdown")
+async def shutdown() -> None:
+    for task in worker_tasks:
+        task.cancel()
+    await asyncio.gather(*worker_tasks, return_exceptions=True)
+    worker_tasks.clear()
+    workers.clear()
 
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "workers": len(workers), "queued": sum(len(q) for q in ready.values())}
+    return {"status": "ok", "workers": len(workers), "queued": metrics()["jobs"]["queued"]}
 
 
 @app.post("/api/jobs", status_code=202)
 async def submit(req: JobRequest) -> dict:
     if req.priority not in (1, 2, 3):
         raise HTTPException(400, "priority must be 1 (high), 2 (normal), or 3 (low)")
-    if req.idempotency_key and req.idempotency_key in idempotency:
-        return jobs[idempotency[req.idempotency_key]]
     if req.idempotency_key:
         persisted = job_store.get_by_idempotency(req.idempotency_key)
         if persisted:
@@ -159,45 +144,35 @@ async def submit(req: JobRequest) -> dict:
            "max_attempts": req.max_attempts, "timeout_seconds": req.timeout_seconds,
            "attempt": 0, "created_at": utcnow(), "worker_id": None,
            "completed_at": None, "error": None, "idempotency_key": req.idempotency_key}
-    jobs[job_id] = job
-    job_store.insert(job)
-    if req.idempotency_key:
-        idempotency[req.idempotency_key] = job_id
-    await enqueue(job)
+    if not job_store.insert(job):
+        if req.idempotency_key:
+            persisted = job_store.get_by_idempotency(req.idempotency_key)
+            if persisted:
+                return persisted
+        raise HTTPException(409, "Job already exists")
     return job
 
 
 @app.get("/api/jobs")
 def list_jobs() -> list[dict]:
-    persisted = job_store.list()
-    return persisted or list(jobs.values())
+    return job_store.list()
 
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str) -> dict:
     persisted = job_store.get(job_id)
-    if persisted is None and job_id not in jobs:
+    if persisted is None:
         raise HTTPException(404, "Job not found")
-    return persisted or jobs[job_id]
+    return persisted
 
 
 @app.post("/api/jobs/{job_id}/cancel")
 def cancel(job_id: str) -> dict:
-    job = jobs.get(job_id)
-    if not job:
+    if job_store.get(job_id) is None:
         raise HTTPException(404, "Job not found")
-    if job["status"] in {"completed", "dead_letter"}:
-        raise HTTPException(409, "Terminal job cannot be cancelled")
-    if job["id"] in running:
-        raise HTTPException(409, "Running job cancellation is not supported by this local worker")
-    job["status"] = "cancelled"
-    job["completed_at"] = utcnow()
-    job_store.update_status(job_id, "cancelled", completed_at=job["completed_at"])
-    delayed.pop(job_id, None)
-    for queue in ready.values():
-        if job_id in queue:
-            queue.remove(job_id)
-    return job
+    if not job_store.cancel(job_id, utcnow()):
+        raise HTTPException(409, "Only queued or scheduled jobs may be cancelled")
+    return job_store.get(job_id)
 
 
 @app.get("/api/workers")
@@ -214,9 +189,9 @@ def get_history() -> list[dict]:
 @app.get("/api/metrics")
 def metrics() -> dict:
     counts = {status: 0 for status in ("queued", "scheduled", "running", "completed", "failed", "dead_letter", "cancelled")}
-    for job in jobs.values():
+    for job in job_store.list():
         counts[job["status"]] = counts.get(job["status"], 0) + 1
-    return {"jobs": counts, "workers": len(workers), "delayed": len(delayed)}
+    return {"jobs": counts, "workers": len(workers), "delayed": counts["scheduled"]}
 
 
 app.mount("/ui", StaticFiles(directory=str(Path(__file__).resolve().parent.parent / "static"), html=True), name="ui")

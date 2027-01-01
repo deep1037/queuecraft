@@ -39,8 +39,8 @@ class SQLiteJobStore:
 
     def insert(self, job: dict):
         with self.lock, self._connect() as connection:
-            connection.execute(
-                """INSERT INTO jobs
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO jobs
                 (id,payload,priority,status,scheduled_at,max_attempts,timeout_seconds,attempt,
                  created_at,worker_id,completed_at,error,idempotency_key)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -49,6 +49,7 @@ class SQLiteJobStore:
                  job["created_at"], job["worker_id"], job["completed_at"], job["error"],
                  job.get("idempotency_key")),
             )
+            return cursor.rowcount == 1
 
     def get_by_idempotency(self, key: str):
         with self._connect() as connection:
@@ -87,8 +88,9 @@ class SQLiteJobStore:
 
     def claim(self, worker_id: str):
         with self.lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT * FROM jobs WHERE status='queued' AND scheduled_at<=? "
+                "SELECT * FROM jobs WHERE status IN ('queued','scheduled') AND scheduled_at<=? "
                 "ORDER BY priority, created_at LIMIT 1",
                 (time.time(),),
             ).fetchone()
@@ -96,9 +98,20 @@ class SQLiteJobStore:
                 return None
             job_id = row["id"]
             changed = connection.execute(
-                "UPDATE jobs SET status='running', worker_id=? WHERE id=? AND status='queued'",
+                "UPDATE jobs SET status='running', worker_id=? WHERE id=? AND status IN ('queued','scheduled')",
                 (worker_id, job_id),
             ).rowcount
             if changed != 1:
                 return None
             return self._row(row)
+
+
+    def cancel(self, job_id: str, completed_at: str):
+        """Only a queued/scheduled job can transition to cancelled."""
+        with self.lock, self._connect() as connection:
+            row = connection.execute(
+                "UPDATE jobs SET status='cancelled', completed_at=? "
+                "WHERE id=? AND status IN ('queued','scheduled')",
+                (completed_at, job_id),
+            )
+            return row.rowcount == 1
