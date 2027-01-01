@@ -1,8 +1,8 @@
 # queuecraft
-Distributed reliable background job processing system with Redis, FastAPI, workers, and monitoring
+Durable background job processing with SQLite, FastAPI, workers, and monitoring
 # QueueCraft
 
-QueueCraft is a distributed background-job processing MVP with priority queues, scheduled execution, retries, exponential backoff, cancellation, worker heartbeats and dead-letter handling.
+QueueCraft is a local background-job processing MVP with a durable SQLite job store, asynchronous workers, priority queues, scheduled execution, retries, exponential backoff, cancellation, worker heartbeats and dead-letter handling.
 
 ## Run
 
@@ -36,17 +36,18 @@ This result measures in-process worker-loop overhead on the current machine, not
 
 ## Engineering guarantees
 
-- At-least-once execution: a worker can retry a job after timeout or crash; handlers must be idempotent.
-- Priority: high (1), normal (2), and low (3) ready queues.
+- SQLite atomically claims due jobs; the worker never processes the same job via a second in-memory queue. Handlers should remain idempotent because retries can repeat work.
+- Crash recovery for jobs already marked running and distributed Redis/PostgreSQL workers are future work.
+- Priority: high (1), normal (2), and low (3) jobs are claimed in priority and creation order.
 - Retries use bounded exponential backoff and move to the dead-letter state after max attempts.
-- Scheduled jobs remain in delayed storage until their run time.
+- Scheduled jobs are persisted and claimed when due.
 - Cancellation is terminal only for queued or scheduled jobs; running cancellation is not claimed.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  API[FastAPI API] --> Enqueue[Priority and Delay Queues]
+  API[FastAPI API] --> Enqueue[SQLite Durable Queue]
   Enqueue --> W1[Worker 1]
   Enqueue --> W2[Worker 2]
   W1 --> History[History]
